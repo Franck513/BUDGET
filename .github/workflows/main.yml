@@ -1,0 +1,211 @@
+name: Génération APK BUDGET
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Récupération du code source
+        uses: actions/checkout@v4
+
+      - name: Libérer de l'espace disque sur le serveur
+        run: |
+          echo "==> Espace disque avant nettoyage :"
+          df -h /
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /usr/local/share/boost
+          sudo rm -rf "$AGENT_TOOLSDIRECTORY"
+          sudo docker image prune --all --force || true
+          sudo apt-get clean
+          echo "==> Espace disque après nettoyage :"
+          df -h /
+
+      - name: Configuration de Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Configuration d'Android SDK 34
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --sdk_root=$ANDROID_HOME "platforms;android-34" "build-tools;34.0.0" || true
+
+      - name: Configuration de Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Configuration de Flutter 3.24.5
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.24.5"
+          cache: true
+
+      - name: Dépendances système Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libjpeg-dev \
+            zlib1g-dev \
+            libfreetype6-dev \
+            liblcms2-dev \
+            libwebp-dev \
+            libgtk-3-dev \
+            ninja-build
+
+      - name: Acceptation des licences Android SDK
+        run: |
+          flutter config --no-analytics
+          yes | flutter doctor --android-licenses || true
+
+      - name: Correction globale du SDK Android, Extension Flutter et Kotlin 2.0.20
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat << 'EOF' > ~/.gradle/gradle.properties
+          flutter.compileSdkVersion=34
+          flutter.targetSdkVersion=34
+          flutter.minSdkVersion=21
+          android.useAndroidX=true
+          android.enableJetifier=true
+          EOF
+
+          cat << 'EOF' > ~/.gradle/init.d/fix_sdk.gradle
+          gradle.projectsLoaded {
+              rootProject.ext.set("kotlin_version", "2.0.20")
+          }
+
+          allprojects {
+              ext.set("kotlin_version", "2.0.20")
+
+              buildscript {
+                  configurations.all {
+                      resolutionStrategy.eachDependency { details ->
+                          if (details.requested.group == "org.jetbrains.kotlin") {
+                              details.useVersion("2.0.20")
+                          }
+                      }
+                  }
+              }
+
+              configurations.all {
+                  resolutionStrategy.eachDependency { details ->
+                      if (details.requested.group == "org.jetbrains.kotlin") {
+                          details.useVersion("2.0.20")
+                      }
+                  }
+              }
+
+              plugins.withId("com.android.application") {
+                  project.android.ext.flutter = [
+                      compileSdkVersion: 34,
+                      targetSdkVersion: 34,
+                      minSdkVersion: 21
+                  ]
+                  project.android.compileSdkVersion 34
+              }
+              plugins.withId("com.android.library") {
+                  project.android.ext.flutter = [
+                      compileSdkVersion: 34,
+                      targetSdkVersion: 34,
+                      minSdkVersion: 21
+                  ]
+                  project.android.compileSdkVersion 34
+              }
+          }
+          EOF
+
+      - name: Préparation des dépendances Pure-Python et Stub PIL
+        run: |
+          python -m pip install --upgrade "pip<24" "setuptools<70" wheel
+          
+          # 1. Configuration des dépendances Python
+          cat << 'EOF' > requirements.txt
+          flet==0.24.1
+          requests
+          fontTools
+          EOF
+          
+          pip install -r requirements.txt
+          
+          # 2. Ingestion directe de fpdf2 et reportlab sans Pillow
+          pip install fpdf2 --target . --no-deps
+          pip install reportlab --target . --no-deps
+
+          # 3. Injection du stub PIL virtuel directement dans l'APK
+          mkdir -p PIL
+          cat << 'EOF' > PIL/__init__.py
+          from .Image import Image
+          EOF
+
+          cat << 'EOF' > PIL/Image.py
+          class Image:
+              def __init__(self):
+                  self.size = (100, 100)
+              @staticmethod
+              def open(fp, mode='r'):
+                  return Image()
+              def resize(self, size, *args, **kwargs):
+                  return self
+              def convert(self, *args, **kwargs):
+                  return self
+              def save(self, *args, **kwargs):
+                  pass
+          EOF
+
+      - name: Compilation de l'APK Flet
+        env:
+          CI: "true"
+          FLUTTER_SUPPRESS_ANALYTICS: "true"
+          PUB_DISABLE_ANALYTICS: "true"
+          PIP_VERBOSE: "1"
+        run: |
+          yes | flet build apk --product "BUDGET" --verbose
+
+      - name: Sauvegarder l'APK en artifact GitHub
+        uses: actions/upload-artifact@v4
+        with:
+          name: BUDGET-Android-APK
+          path: build/**/*.apk
+
+      - name: Publier l'APK sur GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APK_FILE=$(find build -name "*.apk" 2>/dev/null | head -n 1)
+          if [ -z "$APK_FILE" ]; then
+            APK_FILE=$(find . -name "*.apk" 2>/dev/null | head -n 1)
+          fi
+
+          if [ -n "$APK_FILE" ] && [ -f "$APK_FILE" ]; then
+            NEW_APK_NAME="BUDGET.apk"
+            cp "$APK_FILE" "$NEW_APK_NAME"
+            echo "Publication de l'APK sur GitHub Releases..."
+            
+            gh release delete latest --yes || true
+            git tag -d latest || true
+            git push origin :refs/tags/latest || true
+
+            gh release create latest "$NEW_APK_NAME" \
+              --title "Dernière version BUDGET APK" \
+              --notes "Compilation automatique effectuée avec succès." \
+              --prerelease
+              
+            echo "=========================================================="
+            echo " ✔ APK publié ! Téléchargeable dans la rubrique Releases de ton dépôt."
+            echo "=========================================================="
+          else
+            echo "❌ Aucun fichier APK n'a été trouvé."
+            exit 1
+          fi
