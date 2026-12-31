@@ -1,4 +1,8 @@
 from datetime import datetime
+import os
+import shutil
+import tempfile
+from fpdf import FPDF
 from core.database import get_connection
 
 MONTH_LABELS = {
@@ -43,6 +47,41 @@ def _fetch_transactions(year: str | None = None, month: str | None = None, searc
         return cursor.fetchall()
 
 
+class BudgetPDF(FPDF):
+    def __init__(self, period_label: str):
+        super().__init__(orientation="P", unit="mm", format="A4")
+        self.period_label = period_label
+        self.set_auto_page_break(auto=True, margin=16)
+
+    def header(self):
+        self.set_fill_color(15, 52, 96)  # #0F3460
+        self.rect(0, 0, 210, 28, "F")
+
+        self.set_xy(12, 7)
+        self.set_text_color(255, 255, 255)
+        self.set_font("Helvetica", "B", 16)
+        self.cell(0, 8, _safe_text("BUDGET - Relevé de transactions"), ln=1)
+
+        self.set_xy(12, 16)
+        self.set_font("Helvetica", "", 10)
+        self.set_text_color(210, 224, 240)
+        self.cell(0, 6, _safe_text(f"Période : {self.period_label}"), ln=1)
+
+        self.ln(10)
+
+    def footer(self):
+        self.set_y(-12)
+        self.set_font("Helvetica", "I", 8)
+        self.set_text_color(120, 120, 120)
+        now_str = datetime.now().strftime("%d/%m/%Y %H:%M")
+        self.cell(
+            0,
+            8,
+            _safe_text(f"Généré le {now_str}  •  Page {self.page_no()}/{{nb}}"),
+            align="C",
+        )
+
+
 def export_transactions_to_pdf(
     filepath: str,
     year: str | None = None,
@@ -50,105 +89,60 @@ def export_transactions_to_pdf(
     search: str = "",
 ) -> bool:
     """Exporte les transactions filtrées (mois, année, recherche) au format PDF avec FPDF."""
-    try:
-        from fpdf import FPDF
-    except ImportError:
-        print("Erreur : le module 'fpdf2' n'est pas installé (pip install fpdf2).")
-        return False
+    rows = _fetch_transactions(year=year, month=month, search=search)
 
-    try:
-        rows = _fetch_transactions(year=year, month=month, search=search)
+    month_name = MONTH_LABELS.get(month or "00", month or "Tous les mois")
+    period_label = f"{month_name} {year}" if year else "Toutes périodes"
+    if search:
+        period_label += f' (filtre : "{search}")'
 
-        month_name = MONTH_LABELS.get(month or "00", month or "Tous les mois")
-        period_label = f"{month_name} {year}" if year else "Toutes périodes"
-        if search:
-            period_label += f' (filtre : "{search}")'
+    total_income = 0.0
+    total_expense = 0.0
+    for _, t_type, _, amount, _ in rows:
+        amt = abs(float(amount or 0.0))
+        if str(t_type).lower() in ("revenu", "income"):
+            total_income += amt
+        else:
+            total_expense += amt
+    balance = total_income - total_expense
 
-        total_income = 0.0
-        total_expense = 0.0
-        for _, t_type, _, amount, _ in rows:
-            amt = abs(float(amount or 0.0))
-            if str(t_type).lower() in ("revenu", "income"):
-                total_income += amt
-            else:
-                total_expense += amt
-        balance = total_income - total_expense
+    pdf = BudgetPDF(period_label=_safe_text(period_label))
+    pdf.alias_nb_pages()
+    pdf.add_page()
 
-        class BudgetPDF(FPDF):
-            def __init__(self):
-                super().__init__(orientation="P", unit="mm", format="A4")
-                self.set_auto_page_break(auto=True, margin=16)
+    card_w = 60
+    gap = 3
+    y_top = pdf.get_y()
+    cards = [
+        ("Revenus", f"+{total_income:.2f} EUR", (22, 128, 61), (240, 253, 244)),
+        ("Dépenses", f"-{total_expense:.2f} EUR", (185, 28, 28), (254, 242, 242)),
+        ("Solde période", f"{balance:+.2f} EUR", (15, 52, 96), (239, 246, 255)),
+    ]
 
-            def header(self):
-                # Bandeau supérieur
-                self.set_fill_color(15, 52, 96)  # #0F3460
-                self.rect(0, 0, 210, 28, "F")
+    for idx, (label, val, border_rgb, bg_rgb) in enumerate(cards):
+        x = 12 + idx * (card_w + gap)
+        pdf.set_fill_color(*bg_rgb)
+        pdf.set_draw_color(*border_rgb)
+        pdf.set_line_width(0.4)
+        pdf.rect(x, y_top, card_w, 18, "DF")
 
-                self.set_xy(12, 7)
-                self.set_text_color(255, 255, 255)
-                self.set_font("Helvetica", "B", 16)
-                self.cell(0, 8, _safe_text("BUDGET - Relevé de transactions"), ln=1)
+        pdf.set_xy(x + 3, y_top + 2.5)
+        pdf.set_font("Helvetica", "", 8.5)
+        pdf.set_text_color(90, 90, 90)
+        pdf.cell(card_w - 6, 4.5, _safe_text(label))
 
-                self.set_xy(12, 16)
-                self.set_font("Helvetica", "", 10)
-                self.set_text_color(210, 224, 240)
-                self.cell(0, 6, _safe_text(f"Période : {period_label}"), ln=1)
+        pdf.set_xy(x + 3, y_top + 8.5)
+        pdf.set_font("Helvetica", "B", 11.5)
+        pdf.set_text_color(*border_rgb)
+        pdf.cell(card_w - 6, 6.5, _safe_text(val))
 
-                self.ln(10)
+    pdf.set_y(y_top + 25)
 
-            def footer(self):
-                self.set_y(-12)
-                self.set_font("Helvetica", "I", 8)
-                self.set_text_color(120, 120, 120)
-                now_str = datetime.now().strftime("%d/%m/%Y %H:%M")
-                self.cell(
-                    0,
-                    8,
-                    _safe_text(f"Généré le {now_str}  •  Page {self.page_no()}/{{nb}}"),
-                    align="C",
-                )
-
-        pdf = BudgetPDF()
-        pdf.alias_nb_pages()
-        pdf.add_page()
-
-        # Cartes de synthèse (largeur totale = 186 mm, marge gauche = 12 mm)
-        card_w = 60
-        gap = 3
-        y_top = pdf.get_y()
-        cards = [
-            ("Revenus", f"+{total_income:.2f} EUR", (22, 128, 61), (240, 253, 244)),
-            ("Dépenses", f"-{total_expense:.2f} EUR", (185, 28, 28), (254, 242, 242)),
-            ("Solde période", f"{balance:+.2f} EUR", (15, 52, 96), (239, 246, 255)),
-        ]
-
-        for idx, (label, val, border_rgb, bg_rgb) in enumerate(cards):
-            x = 12 + idx * (card_w + gap)
-            pdf.set_fill_color(*bg_rgb)
-            pdf.set_draw_color(*border_rgb)
-            pdf.set_line_width(0.4)
-            pdf.rect(x, y_top, card_w, 18, "DF")
-
-            pdf.set_xy(x + 3, y_top + 2.5)
-            pdf.set_font("Helvetica", "", 8.5)
-            pdf.set_text_color(90, 90, 90)
-            pdf.cell(card_w - 6, 4.5, _safe_text(label))
-
-            pdf.set_xy(x + 3, y_top + 8.5)
-            pdf.set_font("Helvetica", "B", 11.5)
-            pdf.set_text_color(*border_rgb)
-            pdf.cell(card_w - 6, 6.5, _safe_text(val))
-
-        pdf.set_y(y_top + 25)
-
-        if not rows:
-            pdf.set_font("Helvetica", "I", 11)
-            pdf.set_text_color(100, 100, 100)
-            pdf.cell(0, 12, _safe_text("Aucune transaction pour cette période."), align="C")
-            pdf.output(filepath)
-            return True
-
-        # En-têtes du tableau (largeur totale = 186 mm)
+    if not rows:
+        pdf.set_font("Helvetica", "I", 11)
+        pdf.set_text_color(100, 100, 100)
+        pdf.cell(0, 12, _safe_text("Aucune transaction pour cette période."), align="C")
+    else:
         col_widths = [24, 50, 78, 34]
         headers = ["Date", "Catégorie", "Description", "Montant"]
 
@@ -189,15 +183,26 @@ def export_transactions_to_pdf(
             pdf.cell(col_widths[2], 7.5, _safe_text(desc_display)[:46], border="B", fill=fill)
 
             pdf.set_font("Helvetica", "B", 8.5)
-            if is_income:
-                pdf.set_text_color(22, 128, 61)
-            else:
-                pdf.set_text_color(185, 28, 28)
+            pdf.set_text_color(22, 128, 61) if is_income else pdf.set_text_color(185, 28, 28)
             pdf.cell(col_widths[3], 7.5, _safe_text(amount_str), border="B", align="R", fill=fill)
             pdf.set_y(y_row + 7.5)
 
-        pdf.output(filepath)
+    parent_dir = os.path.dirname(filepath)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+
+    # Écriture via fichier temporaire puis copie flux pour limiter les erreurs d'E/S Android
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+        tmp_path = tmp.name
+
+    try:
+        pdf.output(tmp_path)
+        with open(tmp_path, "rb") as src, open(filepath, "wb") as dst:
+            shutil.copyfileobj(src, dst)
         return True
-    except Exception as e:
-        print(f"Erreur d'exportation PDF: {e}")
-        return False
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
